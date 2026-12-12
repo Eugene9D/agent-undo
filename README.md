@@ -5,7 +5,7 @@
 | Verdict | What happens | Examples |
 |---|---|---|
 | `SAFE` | Runs normally, no output | `ls`, `git status`, `npm test`, `rm -rf node_modules` |
-| `SNAPSHOT_FIRST` | Rollback state is captured and `restore.sh` is written **before** the command runs. If the snapshot fails, the command is blocked (fail closed). | `git reset --hard`, `git clean -fdx`, `rm -r src/old`, `sqlite3 app.db "DELETE FROM t"`, `sed -i`, `> config.yml`, `kubectl apply`, `terraform apply`, `crontab -r` |
+| `SNAPSHOT_FIRST` | A pre-execution snapshot is captured and a verified one-command `restore.sh` is emitted **before** the command runs. If the snapshot fails, the command is blocked (fail closed). Rollback is manual: `agent-undo restore ID --yes`. | `git reset --hard`, `git clean -fdx`, `rm -r src/old`, `sqlite3 app.db "DELETE FROM t"`, `sed -i`, `> config.yml`, `kubectl apply`, `terraform apply`, `crontab -r` |
 | `CRITICAL_BLOCK` | Hard block. The agent is told not to retry. A human can allow exactly that command once. | `rm -rf /`, `rm -rf "$UNSET/"`, `rm -rf ~`, `systemctl stop`, `docker system prune`, `DROP TABLE`, `TRUNCATE`, `terraform destroy`, `kubectl delete`, `git push --force`, `mkfs`, `dd of=/dev/sda`, `chmod -R 777 /`, `curl ... \| sh` |
 
 Built after the server-wipe reports in `openai/codex#59060`: an agent ran a destructive command it believed was routine. agent-undo makes that class of mistake either reversible or impossible without a human.
@@ -35,6 +35,11 @@ Requirements: Python 3.8+ (standard library only). Nothing else.
 | OpenAI Codex CLI | `PreToolUse` hook (Claude-compatible JSON plus exit code 2 on deny) | `codex/hooks.json` -> `~/.codex/hooks.json` |
 | Antigravity | Workspace rule + `agent-undo exec --` wrapper + terminal deny list | `antigravity/agent-undo.md` -> `.agent/rules/` |
 | Anything else / CI | `agent-undo exec -- <command>` | |
+
+Wire a host without losing your existing hooks: `agent-undo merge-hooks --host cursor` (or `codex`, `claude`; `--target PATH`
+for a project file, `--dry-run` to preview). It appends the agent-undo entry, keeps every existing hook, writes a timestamped
+backup first, and is a no-op when agent-undo is already wired. `sh install.sh --merge-hooks` does this for each host whose
+config directory exists.
 
 Database MCP tools (any tool whose input has `sql`, `query` or `statement`) are classified too: `DROP`, `TRUNCATE`, `DELETE` / `UPDATE` without `WHERE` are blocked.
 

@@ -1,4 +1,4 @@
-"""agent-undo unit tests (stdlib unittest; also collected by pytest). 14 tests."""
+"""agent-undo unit tests (stdlib unittest; also collected by pytest). 17 tests."""
 import importlib.machinery
 import importlib.util
 import json
@@ -178,6 +178,53 @@ class AgentUndoTests(unittest.TestCase):
         result = au.verify_audit_chain(lines)
         self.assertFalse(result["valid"])
         self.assertEqual(result["broken_at_line"], 1)
+
+    def test_15_merge_hooks_keeps_existing_hooks_and_backs_up(self):
+        target = os.path.join(self.tmp, "cursor", "hooks.json")
+        os.makedirs(os.path.dirname(target))
+        original = {"version": 1, "custom": "keep", "hooks": {
+            "beforeShellExecution": [{"command": "my-linter --check"}], "afterFileEdit": [{"command": "prettier"}]}}
+        with open(target, "w") as fh:
+            json.dump(original, fh)
+        res = au.merge_hooks_file("cursor", target)
+        self.assertTrue(res["written"])
+        self.assertEqual(res["added"], 2)
+        merged = json.load(open(target))
+        self.assertEqual(merged["custom"], "keep")
+        self.assertEqual(merged["hooks"]["afterFileEdit"], [{"command": "prettier"}])
+        shell = [e["command"] for e in merged["hooks"]["beforeShellExecution"]]
+        self.assertEqual(shell, ["my-linter --check", "agent-undo hook --host cursor"])
+        self.assertEqual(merged["hooks"]["beforeMCPExecution"], [{"command": "agent-undo hook --host cursor"}])
+        self.assertEqual(json.load(open(res["backup"])), original)
+
+    def test_16_merge_hooks_is_idempotent_and_creates_missing_file(self):
+        target = os.path.join(self.tmp, "codex", "hooks.json")
+        first = au.merge_hooks_file("codex", target)
+        self.assertTrue(first["written"])
+        self.assertIsNone(first["backup"])
+        before = open(target).read()
+        second = au.merge_hooks_file("codex", target)
+        self.assertEqual((second["added"], second["written"]), (0, False))
+        self.assertEqual(open(target).read(), before)
+        claude = os.path.join(self.tmp, "claude", "settings.json")
+        os.makedirs(os.path.dirname(claude))
+        with open(claude, "w") as fh:
+            json.dump({"model": "x", "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt"}]}]}}, fh)
+        au.merge_hooks_file("claude", claude)
+        pre = json.load(open(claude))["hooks"]["PreToolUse"]
+        self.assertEqual([e["matcher"] for e in pre], ["Edit", "Bash|mcp__.*"])
+        self.assertEqual(json.load(open(claude))["model"], "x")
+
+    def test_17_merge_hooks_refuses_unmergeable_config_without_writing(self):
+        target = os.path.join(self.tmp, "bad.json")
+        for text in ("{not json", json.dumps({"hooks": []}), json.dumps({"hooks": {"PreToolUse": {"x": 1}}})):
+            with open(target, "w") as fh:
+                fh.write(text)
+            with self.assertRaises(au.HookConfigError):
+                au.merge_hooks_file("codex", target)
+            self.assertEqual(open(target).read(), text)
+        self.assertEqual(au.main(["merge-hooks", "--host", "codex", "--target", target]), 1)
+        self.assertEqual(au.main(["merge-hooks", "--host", "nope", "--target", target]), 1)
 
 
 if __name__ == "__main__":
