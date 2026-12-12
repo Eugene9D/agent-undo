@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {"command": "agent-undo hook --host cursor"}
+    ],
+    "beforeMCPExecution": [
+      {"command": "agent-undo hook --host cursor"}
+    ]
+  }
+}

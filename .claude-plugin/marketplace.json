@@ -1,0 +1,13 @@
+{
+  "name": "playrockets-agent-undo",
+  "owner": {"name": "Play Rockets LLC", "url": "https://www.playrockets.com/"},
+  "plugins": [
+    {
+      "name": "agent-undo",
+      "source": "./",
+      "description": "PreToolUse blast-radius guard with automatic rollback snapshots and restore.sh.",
+      "version": "1.0.0",
+      "category": "security"
+    }
+  ]
+}

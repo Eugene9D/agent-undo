@@ -1,0 +1,17 @@
+{
+  "description": "agent-undo: classify every shell and database tool call; snapshot before SNAPSHOT_FIRST, deny CRITICAL_BLOCK.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/agent-undo\" hook --host claude",
+            "timeout": 90
+          }
+        ]
+      }
+    ]
+  }
+}

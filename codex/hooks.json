@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "shell|local_shell|exec_command|unified_exec|Bash",
+        "hooks": [
+          {"type": "command", "command": "agent-undo hook --host codex", "timeout": 90}
+        ]
+      }
+    ]
+  }
+}

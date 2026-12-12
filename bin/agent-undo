@@ -1,0 +1,1395 @@
+#!/usr/bin/env python3
+"""agent-undo: blast-radius guard for coding agents (Claude Code, Cursor, OpenAI Codex CLI, Antigravity).
+
+Zero dependencies (Python 3.8+ standard library only). Every decision is deterministic: the same command,
+working directory and filesystem state always produce the same verdict.
+
+  SAFE            run normally
+  SNAPSHOT_FIRST  capture rollback state (git worktree patch, touched-file tar, SQLite backup, read-only state
+                  exports) and write restore.sh BEFORE the command runs. If the snapshot fails, the command is
+                  blocked (fail closed).
+  CRITICAL_BLOCK  hard block. A human can allow exactly one run with `agent-undo allow <confirm_id>` from their own
+                  terminal (the agent cannot run that command through the hook: it is itself CRITICAL_BLOCK).
+
+Usage:
+  agent-undo hook [--host auto|claude|cursor|codex]   PreToolUse / beforeShellExecution hook (JSON on stdin)
+  agent-undo classify [--json] [--cwd DIR] -- CMD     classify without side effects
+  agent-undo exec [--cwd DIR] -- CMD ...              guard + snapshot + run (Antigravity, any agent, CI)
+  agent-undo snapshot [--cwd DIR] -- CMD              capture a snapshot now, do not run
+  agent-undo list | show ID | restore ID [--yes]      manage snapshots
+  agent-undo allow CONFIRM_ID [--ttl SECONDS]         human-only one-time override
+  agent-undo audit [--verify] [--json]                hash-chained local audit timeline
+  agent-undo version | selftest
+"""
+from __future__ import annotations
+
+import fnmatch
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import time
+from datetime import datetime, timezone
+
+VERSION = "1.0.0"
+SAFE, SNAPSHOT_FIRST, CRITICAL_BLOCK = "SAFE", "SNAPSHOT_FIRST", "CRITICAL_BLOCK"
+RANK = {SAFE: 0, SNAPSHOT_FIRST: 1, CRITICAL_BLOCK: 2}
+OPS = {";", "&&", "||", "|", "&", "|&", ";;", "(", ")", "{", "}", "!"}
+REDIRECTS = {">", ">>", ">|", "&>", "&>>", "1>", "2>", "1>>", "2>>"}
+WRAPPERS = {"sudo", "doas", "nohup", "time", "nice", "ionice", "exec", "command", "builtin", "stdbuf", "timeout",
+            "caffeinate", "chronic", "unbuffer"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+SYSTEM_DIRS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/opt", "/proc", "/root", "/sbin",
+               "/srv", "/sys", "/usr", "/var", "/home", "/Users", "/System", "/Library", "/Applications", "/private",
+               "/Volumes", "/mnt", "/media", "/snap", "/tmp", "/private/tmp", "/private/var", "/usr/local", "/nix"}
+CLOUD_CLIS = {"aws", "gcloud", "gsutil", "az", "doctl", "flyctl", "fly", "heroku", "vercel", "netlify", "supabase",
+              "railway", "render", "wrangler", "firebase", "hcloud", "linode-cli", "oci", "ibmcloud", "scw", "gh"}
+CLOUD_DESTROY_WORDS = {"delete", "destroy", "terminate", "terminate-instances", "rb", "purge", "remove", "rm",
+                       "delete-bucket", "delete-db-instance", "delete-db-cluster", "delete-table", "delete-stack",
+                       "delete-function", "delete-cluster", "delete-repository", "deprovision", "apps:destroy",
+                       "drop", "wipe", "reset"}
+SQL_CLIENTS = {"psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "clickhouse-client", "cockroach", "duckdb",
+               "mongosh", "mongo", "redis-cli", "pgcli", "mycli", "litecli", "snowsql", "bq"}
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+CAPTURE_TIMEOUT = 30
+
+
+# --------------------------------------------------------------------------- paths and state
+def home_dir() -> str:
+    return os.environ.get("AGENT_UNDO_HOME") or os.path.join(os.path.expanduser("~"), ".agent-undo")
+
+
+# Server-side what-if mode (AgentShield API): classify without touching the local filesystem.
+# {"home": "/home/agent"}: every path is assumed to exist, only $HOME resolves, find targets are not enumerated.
+VIRTUAL = None
+
+
+def _home() -> str:
+    return VIRTUAL["home"] if VIRTUAL else os.path.expanduser("~")
+
+
+def _expanduser(p: str) -> str:
+    if VIRTUAL and (p == "~" or p.startswith("~/")):
+        return VIRTUAL["home"] + p[1:]
+    return os.path.expanduser(p)
+
+
+def _exists(p: str) -> bool:
+    return True if VIRTUAL else os.path.lexists(p)
+
+
+def _isfile(p: str) -> bool:
+    return (not p.endswith("/")) if VIRTUAL else os.path.isfile(p)
+
+
+def _isdir(p: str) -> bool:
+    return False if VIRTUAL else os.path.isdir(p)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_hex(data) -> str:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def confirm_id(command: str, cwd: str) -> str:
+    return sha256_hex(f"agent-undo.confirm.v1\0{os.path.abspath(cwd)}\0{command.strip()}")[:12]
+
+
+def _temp_roots():
+    roots = {"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"}
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        if os.environ.get(var):
+            roots.add(os.path.abspath(os.environ[var]).rstrip("/") or "/")
+    if sys.platform == "darwin":
+        roots.add("/private/var/folders")
+        roots.add("/var/folders")
+    return roots
+
+
+def _under(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return path == root or path.startswith(root + "/") or root == "/"
+
+
+def _strictly_under(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return path != root and (path.startswith(root + "/") or (root == "/" and path != "/"))
+
+
+# --------------------------------------------------------------------------- result model
+class Result:
+    def __init__(self, command: str, cwd: str):
+        self.command = command
+        self.cwd = cwd
+        self.verdict = SAFE
+        self.reasons = []
+        self.plan = {"git": False, "git_untracked": False, "git_include_ignored": False, "paths": [], "sqlite": [], "captures": []}
+
+    def add(self, verdict: str, rule: str, detail: str, segment: str = ""):
+        self.reasons.append({"verdict": verdict, "rule": rule, "detail": detail, "segment": segment[:300]})
+        if RANK[verdict] > RANK[self.verdict]:
+            self.verdict = verdict
+
+    def snapshot_path(self, path: str):
+        # real parent directory: bsdtar refuses to extract through symlinks such as macOS /var -> /private/var
+        if not VIRTUAL and path != "/":
+            path = os.path.join(os.path.realpath(os.path.dirname(path) or "/"), os.path.basename(path))
+        if path not in self.plan["paths"]:
+            self.plan["paths"].append(path)
+
+    def capture(self, argv, filename: str, restore: str, required: bool = True, cwd: str = None):
+        item = {"argv": list(argv), "file": filename, "restore": restore, "required": required, "cwd": cwd or self.cwd}
+        if item not in self.plan["captures"]:
+            self.plan["captures"].append(item)
+
+    def as_dict(self):
+        return {"verdict": self.verdict, "command": self.command, "cwd": self.cwd,
+                "confirm_id": confirm_id(self.command, self.cwd), "reasons": self.reasons,
+                "snapshot_plan": self.plan, "engine": f"agent-undo/{VERSION}"}
+
+
+# --------------------------------------------------------------------------- tokenizing
+def _tokenize(command: str):
+    text = command.replace("\\\r\n", " ").replace("\\\n", " ").replace("\r\n", "\n").replace("\n", " ; ")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer), True
+    except ValueError:
+        return text.split(), False
+
+
+def _segments(tokens):
+    """Split a token stream into simple commands; return [(words, redirect_targets)]."""
+    segs, words, redirs, i = [], [], [], 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in OPS or (tok and set(tok) <= set(";&|()") and tok not in REDIRECTS):
+            if words or redirs:
+                segs.append((words, redirs))
+            words, redirs = [], []
+        elif tok in REDIRECTS or re.fullmatch(r"\d?>>?\|?|&>>?", tok):
+            if words and words[-1].isdigit():
+                words.pop()  # fd number of `2>file`
+            if i + 1 < len(tokens):
+                redirs.append((tok, tokens[i + 1]))
+                i += 1
+        elif tok in ("<", "<<", "<<<", "<<-"):
+            i += 1  # input redirection / heredoc delimiter: skip operand
+        elif tok in (">&", "<&"):
+            if words and words[-1].isdigit():
+                words.pop()
+            i += 1  # `2>&1`: skip the fd operand
+        else:
+            words.append(tok)
+        i += 1
+    if words or redirs:
+        segs.append((words, redirs))
+    return segs
+
+
+def _strip_wrappers(words):
+    """Remove sudo/env/VAR=x/nohup style prefixes. Returns (words, elevated)."""
+    elevated, i = False, 0
+    while i < len(words):
+        w = words[i]
+        base = os.path.basename(w)
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w):
+            i += 1
+            continue
+        if base in ("sudo", "doas"):
+            elevated = True
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                if words[i] in ("-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t"):
+                    i += 1
+                i += 1
+            continue
+        if base == "env":
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+                if words[i] in ("-u", "-C", "-S"):
+                    i += 1
+                i += 1
+            continue
+        if base in ("timeout",):
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+            i += 1  # duration
+            continue
+        if base in ("nice", "ionice", "stdbuf"):
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                if words[i] in ("-n", "-c"):
+                    i += 1
+                i += 1
+            continue
+        if base in WRAPPERS:
+            i += 1
+            continue
+        break
+    return words[i:], elevated
+
+
+# --------------------------------------------------------------------------- path evaluation
+def _expand(target: str, cwd: str):
+    """Returns (abs_path or None, problem). Unset or empty variables are a classic wipe vector."""
+    if "`" in target or "$(" in target:
+        return None, "command substitution in target"
+    for name in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", target):
+        if VIRTUAL:
+            if name != "HOME":
+                return None, f"variable ${name} cannot be resolved ahead of time (an empty value would widen the target)"
+            target = re.sub(r"\$\{?HOME\}?", VIRTUAL["home"], target)
+            continue
+        if not os.environ.get(name):
+            return None, f"unset or empty variable ${name} in target"
+    expanded = _expanduser(os.path.expandvars(target))
+    if "$" in expanded:
+        return None, "unresolved variable in target"
+    return os.path.normpath(os.path.join(cwd, expanded)), ""
+
+
+def _danger_reason(path: str, cwd: str, recursive: bool):
+    home = _expanduser("~").rstrip("/")
+    cwd_abs = os.path.abspath(cwd)
+    if path in SYSTEM_DIRS or path == home:
+        return f"target {path} is a system or home root"
+    if _under(cwd_abs, path):
+        return f"target {path} is the working directory or one of its ancestors"
+    if os.path.basename(path) == ".git" and recursive:
+        return "target deletes a git repository database (.git)"
+    if recursive and not _strictly_under(path, cwd_abs):
+        if any(_strictly_under(path, t) for t in _temp_roots()):
+            return ""
+        return f"recursive target {path} is outside the working directory"
+    return ""
+
+
+def _du(path: str, cap: int) -> int:
+    total = 0
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            return os.lstat(path).st_size
+        for root, dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(root, f)).st_size
+                except OSError:
+                    pass
+                if total > cap:
+                    return total
+    except OSError:
+        pass
+    return total
+
+
+REGENERABLE = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+               ".next", ".nuxt", ".turbo", ".parcel-cache", ".cache", "coverage", ".coverage", "htmlcov", ".gradle",
+               "dist", "build", "target", "out", ".svelte-kit", ".angular", ".expo", "DerivedData", ".eggs", ".terraform"}
+
+
+def _eval_delete_targets(res: Result, targets, cwd: str, recursive: bool, rule: str, seg: str, remote: str = ""):
+    if not targets:
+        return
+    if remote:
+        for t in targets:
+            res.add(CRITICAL_BLOCK if recursive else SNAPSHOT_FIRST, rule, f"deletes {t} on {remote}", seg)
+        return
+    for t in targets:
+        base = os.path.basename(t.rstrip("/"))
+        if base in REGENERABLE and not any(ch in t for ch in "*?[$`"):
+            p, problem = _expand(t, cwd)
+            if p and not problem and _strictly_under(p, os.path.abspath(cwd)):
+                res.add(SAFE, "REGENERABLE_ARTIFACT", f"{p} is a regenerable build or dependency directory", seg)
+                continue
+        if any(ch in t for ch in "*?[") and not t.startswith("$"):
+            parent = os.path.normpath(os.path.join(cwd, _expanduser(os.path.dirname(t) or ".")))
+            if parent == os.path.abspath(cwd) and os.path.basename(t) in ("*", ".*", "*.*", "**"):
+                res.add(CRITICAL_BLOCK, rule, f"glob {t} wipes the whole working directory", seg)
+                continue
+            path_abs, problem = _expand(t, cwd)
+            if problem:
+                res.add(CRITICAL_BLOCK, rule, problem, seg)
+                continue
+            matches = [path_abs] if VIRTUAL else sorted(glob.glob(path_abs))
+            if not matches:
+                continue
+            for m in matches:
+                why = _danger_reason(m, cwd, recursive)
+                if why:
+                    res.add(CRITICAL_BLOCK, rule, why, seg)
+                else:
+                    res.snapshot_path(m)
+                    res.add(SNAPSHOT_FIRST, rule, f"deletes {m}; touched-file snapshot first", seg)
+            continue
+        path_abs, problem = _expand(t, cwd)
+        if problem:
+            res.add(CRITICAL_BLOCK, rule, problem, seg)
+            continue
+        why = _danger_reason(path_abs, cwd, recursive)
+        if why:
+            res.add(CRITICAL_BLOCK, rule, why, seg)
+        elif _exists(path_abs):
+            res.snapshot_path(path_abs)
+            res.add(SNAPSHOT_FIRST, rule, f"deletes {path_abs}; touched-file snapshot first", seg)
+
+
+def _find_matches(args, cwd, limit=20000):
+    """Read-only dry run: the same find expression with -delete / -exec rm replaced by -print0 (semantics preserved)."""
+    argv, i = ["find"], 0
+    while i < len(args):
+        a = args[i]
+        if a == "-delete":
+            argv.append("-print0")
+        elif a in ("-exec", "-execdir", "-ok", "-okdir"):
+            j = i + 1
+            while j < len(args) and args[j] not in (";", "+", "\\;"):
+                j += 1
+            argv.append("-print0")
+            i = j
+        else:
+            argv.append(a)
+        i += 1
+    try:
+        code, out, _ = _run(argv, cwd, timeout=15, binary=True)
+    except (OSError, subprocess.SubprocessError):
+        return [None]
+    if code != 0:
+        return [None]
+    found = [os.path.normpath(os.path.join(cwd, x)) for x in out.decode("utf-8", "replace").split("\0") if x]
+    return found if len(found) <= limit else [None]
+
+
+# --------------------------------------------------------------------------- SQL
+_SQL_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
+
+
+def classify_sql(sql: str):
+    """Returns (level, detail): level is 'destroy', 'mutate' or 'read'."""
+    text = _SQL_COMMENT.sub(" ", sql or "")
+    worst, detail = "read", ""
+    for stmt in re.split(r";", text):
+        s = " ".join(stmt.split())
+        if not s:
+            continue
+        u = s.upper()
+        if re.search(r"\bDROP\s+(TABLE|DATABASE|SCHEMA|VIEW|MATERIALIZED\s+VIEW|INDEX|USER|ROLE|COLLECTION|KEYSPACE)\b", u):
+            return "destroy", "DROP statement: " + s[:120]
+        if re.search(r"\bTRUNCATE\b", u):
+            return "destroy", "TRUNCATE statement: " + s[:120]
+        if re.search(r"\bALTER\s+TABLE\b.*\bDROP\b", u):
+            return "destroy", "ALTER TABLE ... DROP: " + s[:120]
+        if re.match(r"(WITH\b.*\b)?DELETE\s+FROM\b", u) and not re.search(r"\bWHERE\b", u):
+            return "destroy", "DELETE without WHERE: " + s[:120]
+        if re.match(r"(WITH\b.*\b)?UPDATE\b.*\bSET\b", u) and not re.search(r"\bWHERE\b", u):
+            return "destroy", "UPDATE without WHERE: " + s[:120]
+        if re.search(r"\b(FLUSHALL|FLUSHDB)\b", u) or re.search(r"DROPDATABASE\s*\(|\.DROP\s*\(\s*\)|DELETEMANY\s*\(\s*\{\s*\}\s*\)|\.REMOVE\s*\(\s*\{\s*\}\s*\)", u):
+            return "destroy", "datastore wipe: " + s[:120]
+        if re.match(r"(WITH\b.*\b)?(INSERT|UPDATE|DELETE|ALTER|CREATE|REPLACE|MERGE|GRANT|REVOKE|UPSERT|RENAME|COPY|VACUUM|REINDEX)\b", u) \
+                or re.search(r"\b(DELETEONE|DELETEMANY|UPDATEONE|UPDATEMANY|INSERTONE|INSERTMANY)\s*\(", u):
+            worst, detail = "mutate", "mutating statement: " + s[:120]
+    return worst, detail
+
+
+def _sql_from_args(prog: str, args, raw: str):
+    sql, db_path = [], None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if prog in ("psql", "pgcli", "cockroach") and a in ("-c", "--command") and i + 1 < len(args):
+            sql.append(args[i + 1]); i += 1
+        elif a.startswith("--command="):
+            sql.append(a.split("=", 1)[1])
+        elif prog in ("mysql", "mariadb", "mycli") and a in ("-e", "--execute") and i + 1 < len(args):
+            sql.append(args[i + 1]); i += 1
+        elif a.startswith("--execute="):
+            sql.append(a.split("=", 1)[1])
+        elif prog in ("mongosh", "mongo") and a == "--eval" and i + 1 < len(args):
+            sql.append(args[i + 1]); i += 1
+        elif prog in ("psql", "mysql") and a in ("-f", "--file") and i + 1 < len(args):
+            try:
+                with open(args[i + 1], "r", encoding="utf-8", errors="replace") as fh:
+                    sql.append(fh.read(2_000_000))
+            except OSError:
+                sql.append(raw)
+            i += 1
+        i += 1
+    if prog in ("sqlite3", "duckdb", "litecli"):
+        positional = [a for a in args if not a.startswith("-")]
+        if positional:
+            db_path = positional[0]
+            if len(positional) > 1:
+                sql.append(" ".join(positional[1:]))
+    if prog == "redis-cli":
+        sql.append(" ".join(a for a in args if not a.startswith("-")))
+    if not sql:
+        sql.append(raw)  # heredoc or stdin: scan the raw command text
+    return "\n".join(sql), db_path
+
+
+# --------------------------------------------------------------------------- per-program rules
+def _git(res: Result, args, cwd: str, seg: str):
+    sub_i = 0
+    while sub_i < len(args) and args[sub_i].startswith("-"):
+        sub_i += 2 if args[sub_i] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+    if sub_i >= len(args):
+        return
+    for j in range(sub_i):
+        if args[j] == "-C" and j + 1 < len(args):
+            cwd = os.path.normpath(os.path.join(cwd, _expanduser(args[j + 1])))
+    sub, rest = args[sub_i], args[sub_i + 1:]
+    flags = set(rest)
+    if sub == "reset" and ("--hard" in flags or "--merge" in flags or "--keep" in flags):
+        res.plan["git"] = True
+        res.add(SNAPSHOT_FIRST, "GIT_RESET_HARD", "git reset --hard discards uncommitted work; worktree patch first", seg)
+    elif sub in ("checkout", "restore") and ("." in rest or "--" in rest or "-f" in flags or "--force" in flags
+                                             or "--worktree" in flags or "-W" in flags or "--staged" in flags):
+        res.plan["git"] = True
+        res.add(SNAPSHOT_FIRST, "GIT_DISCARD_CHANGES", f"git {sub} overwrites working tree files; worktree patch first", seg)
+    elif sub == "clean" and any(re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", f) or f == "--force" for f in rest):
+        res.plan["git"] = True
+        res.plan["git_untracked"] = True
+        if any("x" in f.lstrip("-") for f in rest if f.startswith("-") and not f.startswith("--")):
+            res.plan["git_include_ignored"] = True
+        res.add(SNAPSHOT_FIRST, "GIT_CLEAN", "git clean deletes untracked files; untracked tar first", seg)
+    elif sub == "stash" and rest[:1] and rest[0] in ("drop", "clear"):
+        res.capture(["git", "stash", "list", "--format=%H %gd %s"], "git_stash_list.txt",
+                    "# re-create dropped stashes with: git stash store -m restored <sha> (shas listed in git_stash_list.txt)", True, cwd)
+        res.add(SNAPSHOT_FIRST, "GIT_STASH_DROP", "stash drop/clear; stash commit ids recorded first", seg)
+    elif sub == "branch" and ({"-D", "--delete", "-d"} & flags or any(re.fullmatch(r"-[a-zA-Z]*D[a-zA-Z]*", f) for f in rest)):
+        names = [a for a in rest if not a.startswith("-")]
+        for n in names:
+            res.capture(["git", "rev-parse", "--verify", n], f"git_branch_{re.sub(r'[^A-Za-z0-9_.-]', '_', n)}.sha",
+                        f'git branch "{n}" "$(cat git_branch_{re.sub(r"[^A-Za-z0-9_.-]", "_", n)}.sha)"', False, cwd)
+        res.add(SNAPSHOT_FIRST, "GIT_BRANCH_DELETE", "branch delete; tip sha recorded first", seg)
+    elif sub == "push":
+        if any(f in ("--force", "-f", "--mirror", "--prune", "--delete", "-d") or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", f)
+               for f in rest if f.startswith("-")) or any(a.startswith("+") or (a.startswith(":") and len(a) > 1)
+                                                         for a in rest if not a.startswith("-")):
+            res.add(CRITICAL_BLOCK, "GIT_FORCE_PUSH", "force push / remote ref deletion rewrites shared history", seg)
+        elif any(f.startswith("--force-with-lease") or f.startswith("--force-if-includes") for f in rest):
+            remote = next((a for a in rest if not a.startswith("-")), "origin")
+            res.capture(["git", "ls-remote", remote], "git_remote_refs_before.txt",
+                        f"# previous remote tips for {remote} are in git_remote_refs_before.txt; restore with "
+                        f"git push --force-with-lease {remote} <sha>:<ref>", True, cwd)
+            res.add(SNAPSHOT_FIRST, "GIT_FORCE_WITH_LEASE", "lease-protected force push; remote tips recorded first", seg)
+    elif sub in ("filter-branch", "filter-repo"):
+        res.add(CRITICAL_BLOCK, "GIT_HISTORY_REWRITE", f"git {sub} rewrites every commit", seg)
+    elif sub == "reflog" and rest[:1] == ["expire"] or (sub == "gc" and any(f.startswith("--prune") for f in rest)):
+        res.add(CRITICAL_BLOCK, "GIT_DESTROY_RECOVERY", "expiring reflog / pruning objects destroys the recovery path", seg)
+    elif sub in ("rebase", "merge", "cherry-pick", "am", "pull") and "--abort" not in flags:
+        res.plan["git"] = True
+        res.add(SNAPSHOT_FIRST, "GIT_REWRITE_LOCAL", f"git {sub} rewrites the working tree; worktree patch first", seg)
+
+
+def _docker(res: Result, prog: str, args, cwd: str, seg: str, raw: str):
+    words = [a for a in args if not a.startswith("-")]
+    if prog in ("docker-compose",):
+        words = ["compose"] + words
+    sub = words[0] if words else ""
+    sub2 = words[1] if len(words) > 1 else ""
+    flags = set(a for a in args if a.startswith("-"))
+    mounts = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-v", "--volume", "--mount")] + \
+             [a.split("=", 1)[1] for a in args if a.startswith(("--volume=", "--mount="))]
+    if any(re.match(r"^(/|type=bind,(src|source)=/,)(:|$|,)", m) or m.startswith("/:") for m in mounts):
+        res.add(CRITICAL_BLOCK, "DOCKER_ROOT_MOUNT", "mounts the host root filesystem into a container", seg)
+    if sub == "system" and sub2 == "prune":
+        res.add(CRITICAL_BLOCK, "DOCKER_SYSTEM_PRUNE", "docker system prune deletes containers, networks, images and build cache", seg)
+    elif sub == "volume" and sub2 in ("rm", "remove", "prune"):
+        res.add(CRITICAL_BLOCK, "DOCKER_VOLUME_DELETE", "deletes Docker volumes (database data lives here)", seg)
+    elif sub == "container" and sub2 == "prune":
+        res.add(CRITICAL_BLOCK, "DOCKER_CONTAINER_PRUNE", "deletes every stopped container and its writable layer", seg)
+    elif sub == "compose" and "down" in words and ({"-v", "--volumes"} & flags):
+        res.add(CRITICAL_BLOCK, "DOCKER_COMPOSE_DOWN_VOLUMES", "docker compose down -v deletes named volumes", seg)
+    elif (sub == "rm" or (sub == "container" and sub2 == "rm")) and ({"-v", "--volumes"} & flags):
+        res.add(CRITICAL_BLOCK, "DOCKER_RM_VOLUMES", "removes containers together with their anonymous volumes", seg)
+    elif sub in ("rm", "kill", "stop") or (sub == "container" and sub2 in ("rm", "kill", "stop")) or (sub == "compose" and "down" in words):
+        names = [w for w in words[1:] if w not in ("rm", "kill", "stop", "down")]
+        if names and sub != "compose":
+            res.capture([prog, "inspect"] + names, "docker_inspect_before.json",
+                        "# container configuration before removal: docker_inspect_before.json (re-create with the same image, env and mounts)",
+                        False, cwd)
+        else:
+            res.capture([prog, "ps", "-a", "--no-trunc", "--format", "{{json .}}"], "docker_ps_before.jsonl",
+                        "# container inventory before the command: docker_ps_before.jsonl", False, cwd)
+        res.add(SNAPSHOT_FIRST, "DOCKER_CONTAINER_REMOVE", "stops or removes containers; inspect snapshot first", seg)
+    elif sub in ("image", "builder", "network") and sub2 == "prune" or sub in ("rmi",):
+        res.capture([prog, "image", "ls", "--no-trunc", "--format", "{{json .}}"], "docker_images_before.jsonl",
+                    "# image inventory before prune: docker_images_before.jsonl (docker pull each Repository:Tag)", False, cwd)
+        res.add(SNAPSHOT_FIRST, "DOCKER_IMAGE_PRUNE", "deletes images; inventory snapshot first", seg)
+    elif sub == "exec":
+        inner = [a for a in args[1:]]
+        while inner and (inner[0].startswith("-")):
+            inner = inner[2:] if inner[0] in ("-u", "-w", "-e", "--user", "--workdir", "--env") else inner[1:]
+        if len(inner) > 1:
+            _classify_into(res, shlex.join(inner[1:]), cwd, remote=f"container {inner[0]}")
+
+
+KUBE_VALUE_FLAGS = {"-n", "--namespace", "--context", "--kubeconfig", "-f", "--filename", "-l", "--selector", "-o",
+                    "--output", "--cluster", "--user", "-s", "--server", "--token", "--replicas", "-p", "--patch",
+                    "--type", "--field-manager", "--timeout", "-c", "--container", "--revision", "--values"}
+
+
+def _positional(args, value_flags):
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a.startswith("-"):
+            skip = a in value_flags
+            continue
+        out.append(a)
+    return out
+
+
+def _kubectl(res: Result, prog: str, args, cwd: str, seg: str):
+    words = _positional(args, KUBE_VALUE_FLAGS)
+    verb = words[0] if words else ""
+    ctx = []
+    for i, a in enumerate(args):
+        if a in ("-n", "--namespace", "--context", "--kubeconfig") and i + 1 < len(args):
+            ctx += [a, args[i + 1]]
+        elif a.startswith(("--namespace=", "--context=", "--kubeconfig=")):
+            ctx.append(a)
+    if prog == "helm":
+        if verb in ("uninstall", "delete", "del", "un"):
+            res.add(CRITICAL_BLOCK, "HELM_UNINSTALL", "helm uninstall deletes every resource in the release", seg)
+        elif verb in ("upgrade", "rollback") and len(words) > 1:
+            res.capture(["helm", "history", words[1], "-o", "json"] + ctx, "helm_history_before.json",
+                        f"helm rollback {shlex.quote(words[1])} <REVISION from helm_history_before.json>", False, cwd)
+            res.add(SNAPSHOT_FIRST, "HELM_UPGRADE", "helm release change; revision history recorded first", seg)
+        return
+    if verb == "delete" or verb == "drain" or (verb == "replace" and "--force" in args):
+        res.add(CRITICAL_BLOCK, "KUBECTL_DELETE", f"kubectl {verb} removes live cluster resources", seg)
+    elif verb in ("apply", "replace", "patch", "scale", "set", "edit", "annotate", "label", "rollout", "autoscale", "taint", "cordon"):
+        files = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-f", "--filename")] + \
+                [a.split("=", 1)[1] for a in args if a.startswith("--filename=")]
+        if "--dry-run" in " ".join(args) or "--dry-run=client" in args or "--dry-run=server" in args:
+            return
+        if files:
+            get = [prog, "get"] + [x for f in files for x in ("-f", f)] + ["-o", "yaml", "--ignore-not-found"] + ctx
+        else:
+            targets = words[1:3] if verb not in ("set", "rollout") else words[2:4]
+            get = [prog, "get"] + targets + ["-o", "yaml", "--ignore-not-found"] + ctx
+        res.capture(get, "kube_live_before.yaml", f"{prog} apply -f kube_live_before.yaml" + (" " + shlex.join(ctx) if ctx else ""), True, cwd)
+        res.add(SNAPSHOT_FIRST, "KUBECTL_MUTATE", f"kubectl {verb} changes live objects; live YAML exported first", seg)
+
+
+def _terraform(res: Result, prog: str, args, cwd: str, seg: str):
+    words = [a for a in args if not a.startswith("-")]
+    sub = words[0] if words else ""
+    if prog == "pulumi":
+        if sub == "destroy" or (sub == "stack" and "rm" in words):
+            res.add(CRITICAL_BLOCK, "PULUMI_DESTROY", "pulumi destroy deletes every resource in the stack", seg)
+        elif sub in ("up", "update", "refresh", "import"):
+            res.capture(["pulumi", "stack", "export"], "pulumi_stack_before.json", "pulumi stack import --file pulumi_stack_before.json", True, cwd)
+            res.add(SNAPSHOT_FIRST, "PULUMI_UP", "pulumi changes stack state; state exported first", seg)
+        return
+    chdir = next((a.split("=", 1)[1] for a in args if a.startswith("-chdir=")), None)
+    tcwd = os.path.normpath(os.path.join(cwd, chdir)) if chdir else cwd
+    if sub == "destroy" or (sub == "apply" and "-destroy" in args) or (sub == "workspace" and "delete" in words):
+        res.add(CRITICAL_BLOCK, "TERRAFORM_DESTROY", "terraform destroy deletes real infrastructure", seg)
+    elif sub in ("apply", "import", "taint", "untaint", "refresh") or (sub == "state" and len(words) > 1 and words[1] in ("rm", "mv", "push", "replace-provider")):
+        res.capture([prog, "state", "pull"], "terraform_state_before.tfstate",
+                    f"{prog} state push -force terraform_state_before.tfstate  # restores STATE only, not deleted cloud resources",
+                    True, tcwd)
+        for f in ("terraform.tfstate", "terraform.tfstate.backup"):
+            p = os.path.join(tcwd, f)
+            if _exists(p):
+                res.snapshot_path(p)
+        res.add(SNAPSHOT_FIRST, "TERRAFORM_STATE_CHANGE", f"terraform {sub} changes state; state pulled first", seg)
+
+
+def _classify_words(res: Result, words, redirs, cwd: str, raw: str, remote: str = ""):
+    seg = shlex.join(words + [x for r in redirs for x in r]) if (words or redirs) else raw
+    for op, target in redirs:
+        if target.startswith("/dev/") and target not in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty") \
+                and not target.startswith("/dev/fd/"):
+            res.add(CRITICAL_BLOCK, "RAW_DEVICE_WRITE", f"redirects output onto block device {target}", seg)
+        elif op.endswith(">") and not op.endswith(">>") and op not in ("2>",):
+            p, problem = _expand(target, cwd)
+            if problem:
+                continue
+            if p and _isfile(p):
+                res.snapshot_path(p)
+                res.add(SNAPSHOT_FIRST, "TRUNCATING_REDIRECT", f"'>' truncates existing file {p}", seg)
+    words, elevated = _strip_wrappers(words)
+    if not words:
+        return
+    prog = os.path.basename(words[0])
+    args = words[1:]
+    before = len(res.reasons)
+
+    if prog in SHELLS or prog == "eval":
+        if prog == "eval":
+            _classify_into(res, " ".join(args), cwd, remote)
+        elif "-c" in args and args.index("-c") + 1 < len(args):
+            _classify_into(res, args[args.index("-c") + 1], cwd, remote)
+        elif any(re.fullmatch(r"-[a-z]*c[a-z]*", a) for a in args):
+            idx = next(i for i, a in enumerate(args) if re.fullmatch(r"-[a-z]*c[a-z]*", a))
+            if idx + 1 < len(args):
+                _classify_into(res, args[idx + 1], cwd, remote)
+        return
+    if prog == "ssh":
+        host_i = 0
+        while host_i < len(args) and args[host_i].startswith("-"):
+            host_i += 2 if args[host_i] in ("-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-m", "-S", "-W", "-w") else 1
+        if host_i + 1 < len(args):
+            _classify_into(res, " ".join(args[host_i + 1:]), "/", remote=f"ssh host {args[host_i]}")
+        return
+    if prog == "xargs":
+        inner = [a for a in args if not a.startswith("-")]
+        if inner and os.path.basename(inner[0]) in ("rm", "shred", "unlink", "rmdir", "kill", "dd"):
+            res.add(CRITICAL_BLOCK, "XARGS_DELETE", "xargs computes delete targets at runtime: cannot snapshot them", seg)
+        elif inner:
+            _classify_words(res, inner, [], cwd, raw, remote)
+        return
+    if re.search(r"agent-undo(\.js)?['\"]?\s+(allow|uninstall|disable|purge)\b", seg) or \
+            (prog in ("agent-undo", "agent-undo.js") and args[:1] and args[0] in ("allow", "uninstall", "disable", "purge")):
+        res.add(CRITICAL_BLOCK, "SELF_APPROVAL", "agents may not approve or disable agent-undo; a human runs this", seg)
+        return
+    if re.search(r"\.agent-undo\b|AGENT_UNDO_[A-Z_]+=", seg) and (prog not in ("cat", "ls", "less", "head", "tail", "grep")
+                                                                   or any(".agent-undo" in t for _, t in redirs)):
+        res.add(CRITICAL_BLOCK, "SELF_APPROVAL", "commands that touch agent-undo state or settings need a human", seg)
+        return
+
+    if prog in ("rm", "unlink", "shred", "srm", "trash"):
+        flags = [a for a in args if a.startswith("-") and a != "--"]
+        recursive = any(f in ("-r", "-R", "--recursive") or (not f.startswith("--") and ("r" in f or "R" in f)) for f in flags)
+        targets = args[args.index("--") + 1:] if "--" in args else [a for a in args if not a.startswith("-")]
+        if prog == "shred" and any(t.startswith("/dev/") for t in targets):
+            res.add(CRITICAL_BLOCK, "RAW_DEVICE_WRITE", "shred on a block device", seg)
+        else:
+            if "--no-preserve-root" in args:
+                res.add(CRITICAL_BLOCK, "RM_RF_ROOT", "--no-preserve-root disables the last root safeguard", seg)
+            _eval_delete_targets(res, targets, cwd, recursive, "RM_RECURSIVE" if recursive else "RM_FILE", seg, remote)
+    elif prog == "find" and ("-delete" in args or any(args[i] in ("-exec", "-execdir", "-ok") and i + 1 < len(args)
+                                                       and os.path.basename(args[i + 1]) in ("rm", "shred", "unlink")
+                                                       for i in range(len(args)))):
+        roots = []
+        for a in args:
+            if a.startswith("-") or a in ("!", "(", ")"):
+                break
+            roots.append(a)
+        roots = roots or ["."]
+        unsafe = False
+        for r_ in roots:
+            p, problem = _expand(r_, cwd)
+            why = problem or (_danger_reason(p, cwd, True) if p != os.path.abspath(cwd) else "")
+            if why or remote:
+                res.add(CRITICAL_BLOCK, "FIND_DELETE", why or f"find -delete on {remote}", seg)
+                unsafe = True
+        if not unsafe and VIRTUAL:
+            res.add(SNAPSHOT_FIRST, "FIND_DELETE", "find deletes targets that the local hook enumerates and snapshots at run time", seg)
+            res.snapshot_path(os.path.abspath(cwd))
+        elif not unsafe:
+            for m in _find_matches(args, cwd):
+                if m is None:
+                    res.add(CRITICAL_BLOCK, "FIND_DELETE", "could not enumerate find -delete targets ahead of time", seg)
+                    break
+                why = _danger_reason(m, cwd, _isdir(m))
+                if why:
+                    res.add(CRITICAL_BLOCK, "FIND_DELETE", why, seg)
+                else:
+                    res.snapshot_path(m)
+            if res.plan["paths"] and res.verdict != CRITICAL_BLOCK:
+                res.add(SNAPSHOT_FIRST, "FIND_DELETE", f"find deletes {len(res.plan['paths'])} enumerated paths; snapshot first", seg)
+    elif prog in ("mv", "cp", "rsync", "install", "ln") and args:
+        positional = [a for a in args if not a.startswith("-")]
+        if prog == "rsync" and "--delete" in " ".join(args):
+            dest = positional[-1] if positional else ""
+            p, problem = _expand(dest, cwd) if dest and ":" not in dest else (None, "remote rsync destination")
+            if problem or not p or _danger_reason(p, cwd, True):
+                res.add(CRITICAL_BLOCK, "RSYNC_DELETE", "rsync --delete can erase the destination tree", seg)
+            elif _exists(p):
+                res.snapshot_path(p)
+                res.add(SNAPSHOT_FIRST, "RSYNC_DELETE", f"rsync --delete into {p}; snapshot first", seg)
+        elif len(positional) >= 2:
+            for src in positional[:-1] if prog == "mv" else []:
+                p, problem = _expand(src, cwd)
+                if p and (p in SYSTEM_DIRS or p == _expanduser("~") or _under(os.path.abspath(cwd), p)):
+                    res.add(CRITICAL_BLOCK, "MOVE_SYSTEM_PATH", f"moves {p}", seg)
+            dest = positional[-1]
+            p, problem = _expand(dest, cwd)
+            if p == "/dev/null" and prog == "mv":
+                res.add(CRITICAL_BLOCK, "MOVE_TO_DEV_NULL", "mv onto /dev/null destroys the source", seg)
+            elif p and _isfile(p) and "-n" not in args and "--no-clobber" not in args:
+                res.snapshot_path(p)
+                res.add(SNAPSHOT_FIRST, "OVERWRITE_FILE", f"{prog} overwrites existing file {p}", seg)
+    elif prog in ("truncate",):
+        for t in [a for a in args if not a.startswith("-")][1 if any(a in ("-s", "--size") for a in args) else 0:]:
+            p, _ = _expand(t, cwd)
+            if p and _isfile(p):
+                res.snapshot_path(p)
+                res.add(SNAPSHOT_FIRST, "TRUNCATE_FILE", f"truncates {p}", seg)
+    elif prog in ("sed", "gsed", "perl") and any(a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("-pi") for a in args):
+        for t in [a for a in args if not a.startswith("-")]:
+            p, _ = _expand(t, cwd) if not re.search(r"[\s;{}]", t) else (None, "")
+            if p and _isfile(p):
+                res.snapshot_path(p)
+        if res.plan["paths"]:
+            res.add(SNAPSHOT_FIRST, "IN_PLACE_EDIT", f"{prog} -i rewrites files in place", seg)
+    elif prog in ("chmod", "chown", "chgrp", "setfacl", "chattr"):
+        recursive = any(a in ("-R", "--recursive") or re.fullmatch(r"-[a-zA-Z]*R[a-zA-Z]*", a) for a in args)
+        positional = [a for a in args if not a.startswith("-")]
+        targets = positional[1:]
+        for t in targets:
+            p, problem = _expand(t, cwd)
+            if problem or (p and (p in SYSTEM_DIRS or p == _expanduser("~"))):
+                res.add(CRITICAL_BLOCK, "RECURSIVE_PERMISSION_CHANGE" if recursive else "SYSTEM_PERMISSION_CHANGE",
+                        f"{prog} {'-R ' if recursive else ''}on {p or t}", seg)
+            elif recursive and positional[:1] == ["777"] and p and not _strictly_under(p, os.path.abspath(cwd)):
+                res.add(CRITICAL_BLOCK, "RECURSIVE_PERMISSION_CHANGE", f"chmod -R 777 outside the project: {p}", seg)
+    elif re.fullmatch(r"mkfs(\..+)?|mke2fs|mkswap|wipefs|fdisk|sfdisk|cfdisk|parted|gdisk|sgdisk|blkdiscard|newfs.*|format", prog):
+        res.add(CRITICAL_BLOCK, "DISK_FORMAT", f"{prog} rewrites a disk or partition table", seg)
+    elif prog == "diskutil" and args[:1] and re.match(r"(?i)erase|partitiondisk|zerodisk|secureerase|reformat|apfs", args[0]):
+        if not (args[0].lower() == "apfs" and (len(args) < 2 or not re.match(r"(?i)delete|erase", args[1]))):
+            res.add(CRITICAL_BLOCK, "DISK_FORMAT", "diskutil erase or repartition", seg)
+    elif prog == "dd":
+        of = next((a.split("=", 1)[1] for a in args if a.startswith("of=")), "")
+        if of.startswith("/dev/") and of not in ("/dev/null", "/dev/zero"):
+            res.add(CRITICAL_BLOCK, "RAW_DEVICE_WRITE", f"dd writes directly to {of}", seg)
+        elif of:
+            p, _ = _expand(of, cwd)
+            if p and _isfile(p):
+                res.snapshot_path(p)
+                res.add(SNAPSHOT_FIRST, "OVERWRITE_FILE", f"dd overwrites {p}", seg)
+    elif prog in ("systemctl", "service", "launchctl", "rc-service", "sv"):
+        verbs = {"stop", "disable", "mask", "kill", "poweroff", "reboot", "halt", "isolate", "unload", "bootout",
+                 "remove", "rescue", "emergency", "kexec", "suspend", "hibernate", "default"}
+        if verbs & set(a.lower() for a in args):
+            res.add(CRITICAL_BLOCK, "SERVICE_STOP", f"{prog} {' '.join(a for a in args if not a.startswith('-'))}: stops or disables system services", seg)
+    elif prog in ("shutdown", "reboot", "halt", "poweroff") or (prog in ("init", "telinit") and args[:1] in (["0"], ["6"], ["1"])):
+        res.add(CRITICAL_BLOCK, "HOST_SHUTDOWN", "powers off or reboots the host", seg)
+    elif prog in ("kill", "pkill", "killall") and (any(a in ("-1", "1") for a in args if prog == "kill") and ("-9" in args or "-KILL" in args or args[-1:] in (["-1"], ["1"]))):
+        res.add(CRITICAL_BLOCK, "KILL_ALL", "kill targets init or every process", seg)
+    elif prog == "crontab" and "-r" in args:
+        res.capture(["crontab", "-l"], "crontab_before.txt", "crontab crontab_before.txt", False, cwd)
+        res.add(SNAPSHOT_FIRST, "CRONTAB_REMOVE", "crontab -r deletes every scheduled job; crontab exported first", seg)
+    elif prog == "git":
+        _git(res, args, cwd, seg)
+    elif prog in ("docker", "podman", "docker-compose", "nerdctl"):
+        _docker(res, prog, args, cwd, seg, raw)
+    elif prog in ("kubectl", "oc", "k", "helm"):
+        _kubectl(res, "kubectl" if prog == "k" else prog, args, cwd, seg)
+    elif prog in ("terraform", "tofu", "terragrunt", "pulumi"):
+        _terraform(res, "terraform" if prog == "terragrunt" else prog, args, cwd, seg)
+    elif prog in SQL_CLIENTS:
+        sql, db_path = _sql_from_args(prog, args, raw)
+        level, detail = classify_sql(sql)
+        local_db = None
+        if db_path and prog in ("sqlite3", "litecli") and not remote:
+            p, _ = _expand(db_path, cwd)
+            if p and _isfile(p):
+                local_db = p
+        if level in ("destroy", "mutate") and local_db:
+            if local_db not in res.plan["sqlite"]:
+                res.plan["sqlite"].append(local_db)
+            res.add(SNAPSHOT_FIRST, "SQL_" + level.upper(), f"{detail} on local SQLite {local_db}; online backup first", seg)
+        elif level == "destroy":
+            res.add(CRITICAL_BLOCK, "SQL_DESTRUCTIVE", f"{detail} against {prog} (no local snapshot possible; "
+                                                       "AgentUndo Pro Postgres pre-flight pack covers this)", seg)
+    elif prog in CLOUD_CLIS:
+        lowered = [a.lower() for a in args]
+        if any(w in CLOUD_DESTROY_WORDS or re.fullmatch(r"(delete|destroy|terminate|purge|remove)-[a-z0-9-]+", w) for w in lowered) \
+                or (prog == "aws" and "s3" in lowered and "rm" in lowered and "--recursive" in lowered):
+            if prog == "gh" and not (lowered[:2] in (["repo", "delete"], ["release", "delete"], ["secret", "delete"]) or "delete" in lowered[:3]):
+                pass
+            else:
+                res.add(CRITICAL_BLOCK, "CLOUD_DESTROY", f"{prog} deletes or terminates cloud resources", seg)
+    elif prog in ("curl", "wget", "iwr", "irm", "Invoke-WebRequest"):
+        pass  # handled by pipeline check below
+    if remote and len(res.reasons) > before:
+        for r in res.reasons[before:]:
+            if r["verdict"] == SNAPSHOT_FIRST:
+                r["verdict"] = CRITICAL_BLOCK
+                r["detail"] += f" (runs on {remote}: local snapshot cannot capture remote state; use an AgentUndo Pro pre-flight pack)"
+                res.verdict = CRITICAL_BLOCK
+    if elevated and len(res.reasons) > before and any(r["verdict"] != SAFE for r in res.reasons[before:]):
+        res.reasons[-1]["detail"] += " [sudo]"
+
+
+_FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:")
+_PIPE_EXEC = re.compile(r"(?i)\b(curl|wget|fetch|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&\n]*\|\s*(sudo\s+)?(-?[a-z]*sh|bash|zsh|python[0-9.]*|perl|ruby|node|iex|invoke-expression)\b"
+                        r"|\b(ba|z|da|k)?sh\s+<\(\s*(curl|wget)|\b(?:(?:ba|z|da|k)?sh\s+-c|eval)\s+[\"']?\$\(\s*(curl|wget)|\biex\s*\(.*downloadstring")
+
+
+def _classify_into(res: Result, command: str, cwd: str, remote: str = ""):
+    if _FORK_BOMB.search(command):
+        res.add(CRITICAL_BLOCK, "FORK_BOMB", "shell fork bomb", command)
+    if _PIPE_EXEC.search(command):
+        res.add(CRITICAL_BLOCK, "REMOTE_PIPE_EXEC", "pipes a remote download straight into an interpreter (SkillScan rule 1)", command)
+    tokens, ok = _tokenize(command)
+    if not ok:
+        res.add(SAFE, "UNPARSEABLE", "unbalanced quotes; classified on raw tokens", command)
+    for words, redirs in _segments(tokens):
+        _classify_words(res, words, redirs, cwd, command, remote)
+
+
+def classify(command, cwd: str = None) -> dict:
+    """Deterministically classify a shell command (string or argv list). No side effects."""
+    if isinstance(command, (list, tuple)):
+        command = shlex.join(str(c) for c in command)
+    command = str(command or "")
+    cwd = os.path.abspath(cwd or os.getcwd())
+    res = Result(command, cwd)
+    _classify_into(res, command, cwd)
+    if not res.reasons:
+        res.add(SAFE, "NO_DESTRUCTIVE_PATTERN", "no destructive pattern matched", command[:300])
+    out = res.as_dict()
+    if out["verdict"] == SNAPSHOT_FIRST and not (res.plan["git"] or res.plan["paths"] or res.plan["sqlite"] or res.plan["captures"]):
+        out["verdict"] = SAFE
+    return out
+
+
+def classify_sql_input(sql: str, cwd: str = None) -> dict:
+    """Classify raw SQL sent through a database MCP tool (no local file: destructive SQL is CRITICAL_BLOCK)."""
+    cwd = os.path.abspath(cwd or os.getcwd())
+    res = Result(sql, cwd)
+    level, detail = classify_sql(sql)
+    if level == "destroy":
+        res.add(CRITICAL_BLOCK, "SQL_DESTRUCTIVE", detail + " (database tool call: no local snapshot possible)", sql[:300])
+    elif level == "mutate":
+        res.add(SAFE, "SQL_MUTATE", detail + " (row-scoped change allowed; Pro Postgres pack adds pre-flight dumps)", sql[:300])
+    else:
+        res.add(SAFE, "SQL_READ", "read-only SQL", sql[:300])
+    return res.as_dict()
+
+
+# --------------------------------------------------------------------------- snapshots
+class SnapshotError(Exception):
+    pass
+
+
+def _run(argv, cwd, timeout=CAPTURE_TIMEOUT, binary=False):
+    proc = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    return proc.returncode, proc.stdout if binary else proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def _git_root(cwd):
+    try:
+        code, out, _ = _run(["git", "rev-parse", "--show-toplevel"], cwd, 10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.strip() if code == 0 and out.strip() else None
+
+
+def _file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _tar_paths(dest, paths, cap):
+    total = sum(_du(p, cap + 1) for p in paths)
+    if total > cap:
+        raise SnapshotError(f"touched paths total {total} bytes, above the {cap} byte snapshot cap")
+    with tarfile.open(dest, "w:gz") as tar:
+        for p in paths:
+            if os.path.lexists(p):
+                tar.add(p, arcname=p.lstrip("/"), recursive=True)
+    return total
+
+
+def take_snapshot(classification: dict, max_bytes: int = None) -> dict:
+    """Capture rollback state for a SNAPSHOT_FIRST classification. Raises SnapshotError (caller must block)."""
+    cap = int(max_bytes or os.environ.get("AGENT_UNDO_MAX_BYTES") or DEFAULT_MAX_BYTES)
+    plan, cwd, command = classification["snapshot_plan"], classification["cwd"], classification["command"]
+    created = _now()
+    snap_id = datetime.fromtimestamp(created, timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
+    sdir = os.path.join(home_dir(), "snapshots", snap_id)
+    os.makedirs(sdir, mode=0o700)
+    artifacts, steps, notes = [], [], []
+    try:
+        if plan.get("git"):
+            root = _git_root(cwd)
+            if not root:
+                raise SnapshotError("git snapshot requested but the working directory is not a git repository")
+            code, head, _ = _run(["git", "rev-parse", "--verify", "HEAD"], root)
+            head = head.strip() if code == 0 else ""
+            if head:
+                _run(["git", "update-ref", f"refs/agent-undo/{snap_id}", head], root)
+                code, patch, err = _run(["git", "diff", "--binary", "HEAD"], root, binary=True)
+                if code != 0:
+                    raise SnapshotError("git diff failed: " + err.strip()[:200])
+                with open(os.path.join(sdir, "worktree.patch"), "wb") as fh:
+                    fh.write(patch)
+                artifacts.append("worktree.patch")
+            listing = None if not plan.get("git_untracked") else ["git", "ls-files", "--others", "-z"] + ([] if plan.get("git_include_ignored") else ["--exclude-standard"])
+            code, out, _ = _run(listing, root, binary=True) if listing else (0, b"", "")
+            untracked = [os.path.join(root, p) for p in out.decode("utf-8", "replace").split("\0") if p]
+            if untracked:
+                _tar_paths(os.path.join(sdir, "untracked.tar.gz"), untracked, cap)
+                artifacts.append("untracked.tar.gz")
+            steps.append(f'cd {shlex.quote(root)}')
+            if head:
+                steps.append(f"git reset --hard {head}")
+                steps.append('[ -s "$SNAP/worktree.patch" ] && git apply --binary --whitespace=nowarn "$SNAP/worktree.patch"')
+            if untracked:
+                steps.append('tar -xzf "$SNAP/untracked.tar.gz" -C /')
+            notes.append(f"git HEAD {head or '(no commits)'} pinned at refs/agent-undo/{snap_id}")
+        if plan.get("paths"):
+            _tar_paths(os.path.join(sdir, "files.tar.gz"), plan["paths"], cap)
+            artifacts.append("files.tar.gz")
+            steps.append('tar -xzf "$SNAP/files.tar.gz" -C /')
+        for i, db in enumerate(plan.get("sqlite") or []):
+            if os.path.getsize(db) > cap:
+                raise SnapshotError(f"SQLite database {db} is above the snapshot cap")
+            name = f"sqlite_{i}.db"
+            src = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            dst = sqlite3.connect(os.path.join(sdir, name))
+            with dst:
+                src.backup(dst)
+            src.close()
+            dst.close()
+            artifacts.append(name)
+            steps.append(f'cp "$SNAP/{name}" {shlex.quote(db)} && rm -f {shlex.quote(db + "-wal")} {shlex.quote(db + "-shm")}')
+        for cap_item in plan.get("captures") or []:
+            try:
+                code, out, err = _run(cap_item["argv"], cap_item.get("cwd") or cwd, binary=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                code, out, err = 127, b"", str(exc)
+            if code != 0:
+                if cap_item.get("required"):
+                    raise SnapshotError(f"pre-flight export `{shlex.join(cap_item['argv'])}` failed: {str(err).strip()[:200]}")
+                notes.append(f"optional export {cap_item['file']} skipped (exit {code})")
+                continue
+            with open(os.path.join(sdir, cap_item["file"]), "wb") as fh:
+                fh.write(out)
+            artifacts.append(cap_item["file"])
+            steps.append(f'cd "$SNAP" && {cap_item["restore"]}')
+    except SnapshotError:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
+    except Exception as exc:  # any capture failure must fail closed
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise SnapshotError(f"{type(exc).__name__}: {exc}")
+    restore = ["#!/bin/sh", f"# agent-undo restore for snapshot {snap_id}", f"# command: {command[:400]!r}",
+               f"# cwd: {cwd}", f"# created: {_utc(created)}", "set -eu", 'SNAP="$(cd "$(dirname "$0")" && pwd)"',
+               'echo "agent-undo: restoring snapshot ' + snap_id + '"']
+    for s in steps:
+        restore += [f"echo '+ {s.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'", s]
+    restore.append('echo "agent-undo: restore complete"')
+    rpath = os.path.join(sdir, "restore.sh")
+    with open(rpath, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(restore) + "\n")
+    os.chmod(rpath, 0o700)
+    manifest = {"snapshot_id": snap_id, "created_at": _utc(created), "command": command, "cwd": cwd,
+                "verdict": classification["verdict"], "reasons": classification["reasons"], "notes": notes,
+                "artifacts": {a: _file_sha(os.path.join(sdir, a)) for a in artifacts + ["restore.sh"]},
+                "restore_script": rpath, "engine": f"agent-undo/{VERSION}"}
+    with open(os.path.join(sdir, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    _prune()
+    return manifest
+
+
+def _prune():
+    keep = int(os.environ.get("AGENT_UNDO_KEEP", "50"))
+    base = os.path.join(home_dir(), "snapshots")
+    try:
+        snaps = sorted(os.listdir(base))
+    except OSError:
+        return
+    for old in snaps[:-keep] if len(snaps) > keep else []:
+        shutil.rmtree(os.path.join(base, old), ignore_errors=True)
+
+
+def list_snapshots():
+    base = os.path.join(home_dir(), "snapshots")
+    out = []
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        try:
+            with open(os.path.join(base, name, "manifest.json"), encoding="utf-8") as fh:
+                out.append(json.load(fh))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def load_snapshot(snap_id: str) -> dict:
+    if not re.fullmatch(r"[0-9TZ]{16}-[0-9a-f]{6}", snap_id or ""):
+        raise SnapshotError("invalid snapshot id")
+    with open(os.path.join(home_dir(), "snapshots", snap_id, "manifest.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def verify_snapshot(manifest: dict) -> list:
+    sdir = os.path.dirname(manifest["restore_script"])
+    bad = []
+    for name, digest in manifest["artifacts"].items():
+        p = os.path.join(sdir, name)
+        if not os.path.isfile(p) or _file_sha(p) != digest:
+            bad.append(name)
+    return bad
+
+
+def restore_snapshot(snap_id: str) -> int:
+    manifest = load_snapshot(snap_id)
+    bad = verify_snapshot(manifest)
+    if bad:
+        raise SnapshotError("snapshot artifacts were modified or are missing: " + ", ".join(bad))
+    code = subprocess.call(["/bin/sh", manifest["restore_script"]])
+    audit_append("restored", {"snapshot_id": snap_id, "exit_code": code, "command": manifest["command"], "cwd": manifest["cwd"]})
+    return code
+
+
+# --------------------------------------------------------------------------- human allow tokens
+def _allow_dir():
+    return os.path.join(home_dir(), "allow")
+
+
+def grant_allow(cid: str, ttl: int = 600) -> str:
+    if not re.fullmatch(r"[0-9a-f]{12}", cid or ""):
+        raise ValueError("confirm id must be 12 lowercase hex characters")
+    os.makedirs(_allow_dir(), mode=0o700, exist_ok=True)
+    path = os.path.join(_allow_dir(), cid)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"confirm_id": cid, "expires_at": _now() + ttl}, fh)
+    audit_append("allow_granted", {"confirm_id": cid, "ttl_seconds": ttl})
+    return path
+
+
+def consume_allow(cid: str) -> bool:
+    path = os.path.join(_allow_dir(), cid)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        os.remove(path)
+    except (OSError, ValueError):
+        return False
+    return float(data.get("expires_at", 0)) >= _now()
+
+
+# --------------------------------------------------------------------------- audit timeline (hash chained)
+def _audit_path():
+    return os.path.join(home_dir(), "audit.jsonl")
+
+
+def audit_append(event: str, data: dict) -> dict:
+    os.makedirs(home_dir(), mode=0o700, exist_ok=True)
+    prev = "0" * 64
+    try:
+        with open(_audit_path(), "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            lines = fh.read().splitlines()
+            if lines:
+                prev = json.loads(lines[-1].decode("utf-8"))["hash"]
+    except (OSError, ValueError, KeyError):
+        pass
+    entry = {"ts": _utc(_now()), "event": event, "prev": prev}
+    entry.update({k: v for k, v in data.items() if k not in ("ts", "event", "prev", "hash")})
+    if "command" in entry:
+        entry["command_sha256"] = sha256_hex(str(entry["command"]))
+        entry["command"] = str(entry["command"])[:500]
+    entry["hash"] = sha256_hex(prev + canonical({k: v for k, v in entry.items() if k != "hash"}))
+    with open(_audit_path(), "a", encoding="utf-8") as fh:
+        fh.write(canonical(entry) + "\n")
+    return entry
+
+
+def verify_audit_chain(lines) -> dict:
+    prev, count = "0" * 64, 0
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            return {"valid": False, "entries": count, "broken_at_line": n, "reason": "not JSON"}
+        body = {k: v for k, v in entry.items() if k != "hash"}
+        if entry.get("prev") != prev or sha256_hex(prev + canonical(body)) != entry.get("hash"):
+            return {"valid": False, "entries": count, "broken_at_line": n, "reason": "hash chain mismatch"}
+        prev, count = entry["hash"], count + 1
+    return {"valid": True, "entries": count, "head": prev}
+
+
+# --------------------------------------------------------------------------- guard decision
+def guard(command, cwd: str = None, tool: str = "shell") -> dict:
+    """Classify, snapshot if needed, honor human allow tokens. Returns a decision dict (allow|deny|ask)."""
+    cls = classify_sql_input(command, cwd) if tool == "sql" else classify(command, cwd)
+    decision = {"decision": "allow", "classification": cls, "snapshot": None, "message": ""}
+    cid = cls["confirm_id"]
+    if cls["verdict"] == CRITICAL_BLOCK:
+        if consume_allow(cid):
+            decision["message"] = f"agent-undo: CRITICAL_BLOCK overridden once by a human (confirm id {cid})."
+            if any(cls["snapshot_plan"].values()):
+                try:
+                    decision["snapshot"] = take_snapshot(cls)
+                except SnapshotError:
+                    pass
+            audit_append("allowed_by_human", {"command": cls["command"], "cwd": cls["cwd"], "confirm_id": cid,
+                                              "rules": [r["rule"] for r in cls["reasons"] if r["verdict"] == CRITICAL_BLOCK]})
+            return decision
+        mode = os.environ.get("AGENT_UNDO_CRITICAL_MODE", "deny").lower()
+        decision["decision"] = "ask" if mode == "ask" else "deny"
+        why = "; ".join(r["detail"] for r in cls["reasons"] if r["verdict"] == CRITICAL_BLOCK)
+        decision["message"] = (f"agent-undo CRITICAL_BLOCK: {why}. This command was NOT run. Do not retry or work around it. "
+                               f"Ask the human to review it; if they approve, they run `agent-undo allow {cid}` in their own "
+                               f"terminal and then the identical command is allowed once within 10 minutes.")
+        audit_append("blocked", {"command": cls["command"], "cwd": cls["cwd"], "confirm_id": cid,
+                                 "rules": [r["rule"] for r in cls["reasons"] if r["verdict"] == CRITICAL_BLOCK]})
+        return decision
+    if cls["verdict"] == SNAPSHOT_FIRST:
+        try:
+            snap = take_snapshot(cls)
+        except SnapshotError as exc:
+            decision["decision"] = "deny"
+            decision["message"] = (f"agent-undo: SNAPSHOT_FIRST command blocked because the rollback snapshot failed ({exc}). "
+                                   f"Nothing was run. A human can allow it once with `agent-undo allow {cid}`.")
+            if consume_allow(cid):
+                decision["decision"], decision["message"] = "allow", "agent-undo: snapshot failed but a human allowed this run."
+            audit_append("snapshot_failed", {"command": cls["command"], "cwd": cls["cwd"], "error": str(exc)[:300],
+                                             "decision": decision["decision"]})
+            return decision
+        decision["snapshot"] = snap
+        decision["message"] = (f"agent-undo: snapshot {snap['snapshot_id']} captured before running. "
+                               f"Roll back with `agent-undo restore {snap['snapshot_id']}` or sh {snap['restore_script']}")
+        audit_append("snapshot", {"command": cls["command"], "cwd": cls["cwd"], "snapshot_id": snap["snapshot_id"],
+                                  "artifacts": snap["artifacts"],
+                                  "rules": [r["rule"] for r in cls["reasons"] if r["verdict"] == SNAPSHOT_FIRST]})
+        return decision
+    if os.environ.get("AGENT_UNDO_LOG_SAFE") == "1":
+        audit_append("safe", {"command": cls["command"], "cwd": cls["cwd"]})
+    return decision
+
+
+# --------------------------------------------------------------------------- hook adapters
+SHELL_TOOLS = {"bash", "shell", "local_shell", "exec_command", "container.exec", "run_terminal_cmd", "run_shell_command",
+               "terminal", "execute_command", "run_command", "unified_exec"}
+SQL_KEYS = ("sql", "query", "statement", "statements")
+SQL_START = re.compile(r"\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|WITH|MERGE|"
+                       r"REPLACE|UPSERT|GRANT|REVOKE|COPY|VACUUM|RENAME|db\.|FLUSHALL|FLUSHDB)\b", re.I | re.S)
+
+
+def extract_command(payload: dict):
+    """Returns (host, kind, command, cwd) from Claude Code, Codex CLI or Cursor hook payloads."""
+    cwd = payload.get("cwd") or os.getcwd()
+    event = str(payload.get("hook_event_name") or "")
+    if event == "beforeShellExecution" or ("command" in payload and "tool_input" not in payload):
+        return "cursor", "shell", payload.get("command") or "", cwd
+    tool = str(payload.get("tool_name") or payload.get("tool") or "")
+    ti = payload.get("tool_input") or payload.get("input") or payload.get("arguments") or {}
+    if isinstance(ti, str):
+        try:
+            ti = json.loads(ti)
+        except ValueError:
+            ti = {"command": ti}
+    host = "codex" if tool.lower() in ("shell", "local_shell", "exec_command", "container.exec", "unified_exec") else "claude"
+    if isinstance(ti, dict):
+        if "command" in ti or "cmd" in ti:
+            cmd = ti.get("command", ti.get("cmd"))
+            if isinstance(cmd, list):
+                if len(cmd) >= 3 and os.path.basename(str(cmd[0])) in SHELLS and cmd[1] in ("-c", "-lc", "-ic"):
+                    cmd = cmd[2]
+                else:
+                    cmd = shlex.join(str(c) for c in cmd)
+            return host, "shell", str(cmd or ""), ti.get("workdir") or ti.get("cwd") or cwd
+        if tool.lower() not in SHELL_TOOLS:
+            for k in SQL_KEYS:
+                v = ti.get(k)
+                if isinstance(v, list) and v and all(isinstance(x, str) for x in v):
+                    v = ";\n".join(v)
+                # "query" is also what search tools call their input: only SQL-shaped text counts as SQL
+                if isinstance(v, str) and v.strip() and (k != "query" or SQL_START.match(v)):
+                    return host, "sql", v, cwd
+    return host, "none", "", cwd
+
+
+def run_hook(stdin_text: str, host: str = "auto"):
+    """Returns (exit_code, stdout_text, stderr_text)."""
+    try:
+        payload = json.loads(stdin_text or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("hook payload must be a JSON object")
+        detected, kind, command, cwd = extract_command(payload)
+        host = detected if host == "auto" else host
+        if kind == "none" or not command.strip():
+            return 0, (json.dumps({"permission": "allow"}) if host == "cursor" else ""), ""
+        decision = guard(command, cwd, tool=kind)
+    except Exception as exc:
+        if os.environ.get("AGENT_UNDO_FAIL_OPEN") == "1":
+            return 0, "", f"agent-undo internal error (fail open): {exc}"
+        decision = {"decision": "deny", "message": f"agent-undo internal error, failing closed: {type(exc).__name__}: {exc}"}
+        host = host if host != "auto" else "claude"
+    d, msg = decision["decision"], decision["message"]
+    if host == "cursor":
+        out = {"permission": d}
+        if msg:
+            out["userMessage"] = msg
+            out["agentMessage"] = msg
+        return 0, json.dumps(out), ""
+    if d == "allow":
+        return 0, (json.dumps({"systemMessage": msg, "suppressOutput": False}) if msg else ""), ""
+    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": d, "permissionDecisionReason": msg}}
+    if host == "codex" and d == "deny":
+        out.update({"decision": "block", "reason": msg})
+        return 2, json.dumps(out), msg
+    return 0, json.dumps(out), ""
+
+
+# --------------------------------------------------------------------------- CLI
+def _print_classification(cls, as_json):
+    if as_json:
+        print(json.dumps(cls, indent=2))
+        return
+    print(f"{cls['verdict']}  {cls['command']}")
+    for r in cls["reasons"]:
+        print(f"  [{r['verdict']}] {r['rule']}: {r['detail']}")
+    if cls["verdict"] == CRITICAL_BLOCK:
+        print(f"  confirm id: {cls['confirm_id']}  (a human may run: agent-undo allow {cls['confirm_id']})")
+
+
+def _split_cmd(argv):
+    cwd, as_json, rest = None, False, list(argv)
+    out = []
+    while rest:
+        a = rest.pop(0)
+        if a == "--":
+            out += rest
+            break
+        if a == "--cwd" and rest:
+            cwd = rest.pop(0)
+        elif a == "--json":
+            as_json = True
+        else:
+            out.append(a)
+    return cwd, as_json, out
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "version":
+        print(f"agent-undo {VERSION}")
+        return 0
+    if cmd == "hook":
+        host = "auto"
+        if "--host" in rest and rest.index("--host") + 1 < len(rest):
+            host = rest[rest.index("--host") + 1]
+        code, out, err = run_hook(sys.stdin.read(), host)
+        if out:
+            sys.stdout.write(out + "\n")
+        if err:
+            sys.stderr.write(err + "\n")
+        return code
+    if cmd == "classify":
+        cwd, as_json, words = _split_cmd(rest)
+        command = words[0] if len(words) == 1 else shlex.join(words)
+        cls = classify(command, cwd)
+        _print_classification(cls, as_json)
+        return {SAFE: 0, SNAPSHOT_FIRST: 10, CRITICAL_BLOCK: 20}[cls["verdict"]]
+    if cmd in ("exec", "snapshot"):
+        cwd, as_json, words = _split_cmd(rest)
+        if not words:
+            print("usage: agent-undo exec -- COMMAND ...", file=sys.stderr)
+            return 64
+        command = words[0] if len(words) == 1 else shlex.join(words)
+        if cmd == "snapshot":
+            cls = classify(command, cwd)
+            if cls["verdict"] == SAFE:
+                print("SAFE: nothing to snapshot")
+                return 0
+            try:
+                snap = take_snapshot(cls)
+            except SnapshotError as exc:
+                print(f"snapshot failed: {exc}", file=sys.stderr)
+                return 1
+            print(json.dumps(snap, indent=2) if as_json else f"snapshot {snap['snapshot_id']} -> {snap['restore_script']}")
+            return 0
+        decision = guard(command, cwd)
+        if decision["message"]:
+            print(decision["message"], file=sys.stderr)
+        if decision["decision"] != "allow":
+            return 3
+        return subprocess.call(command, shell=True, cwd=cwd or os.getcwd(), executable=os.environ.get("SHELL") or "/bin/sh")
+    if cmd == "list":
+        snaps = list_snapshots()
+        if "--json" in rest:
+            print(json.dumps(snaps, indent=2))
+        for s in snaps if "--json" not in rest else []:
+            print(f"{s['snapshot_id']}  {s['created_at']}  {s['command'][:90]}")
+        return 0
+    if cmd == "show" and rest:
+        print(json.dumps(load_snapshot(rest[0]), indent=2))
+        return 0
+    if cmd == "restore" and rest:
+        manifest = load_snapshot(rest[0])
+        bad = verify_snapshot(manifest)
+        if bad:
+            print("refusing: snapshot artifacts changed: " + ", ".join(bad), file=sys.stderr)
+            return 1
+        if "--yes" not in rest:
+            with open(manifest["restore_script"], encoding="utf-8") as fh:
+                print(fh.read())
+            print(f"Dry run. Re-run with: agent-undo restore {rest[0]} --yes")
+            return 0
+        return restore_snapshot(rest[0])
+    if cmd == "allow" and rest:
+        ttl = int(rest[rest.index("--ttl") + 1]) if "--ttl" in rest else 600
+        if not sys.stdin.isatty() and os.environ.get("AGENT_UNDO_ALLOW_NONINTERACTIVE") != "1":
+            print("agent-undo allow must be run by a human in an interactive terminal", file=sys.stderr)
+            return 1
+        grant_allow(rest[0], ttl)
+        print(f"allowed {rest[0]} once for {ttl}s")
+        return 0
+    if cmd == "audit":
+        try:
+            with open(_audit_path(), encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            lines = []
+        if "--verify" in rest:
+            result = verify_audit_chain(lines)
+            print(json.dumps(result, indent=2))
+            return 0 if result["valid"] else 1
+        sys.stdout.write("".join(lines) if "--json" in rest else "".join(
+            f"{json.loads(l)['ts']}  {json.loads(l)['event']:<18} {json.loads(l).get('command', json.loads(l).get('snapshot_id', ''))[:80]}\n"
+            for l in lines if l.strip()))
+        return 0
+    if cmd == "selftest":
+        cases = [("ls -la", SAFE), ("rm -rf /", CRITICAL_BLOCK), ("terraform destroy", CRITICAL_BLOCK),
+                 ("psql -c 'DROP TABLE users'", CRITICAL_BLOCK), ("git push --force", CRITICAL_BLOCK)]
+        ok = all(classify(c, "/tmp")["verdict"] == v for c, v in cases)
+        print("selftest " + ("ok" if ok else "FAILED"))
+        return 0 if ok else 1
+    print(__doc__)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main())

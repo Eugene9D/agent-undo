@@ -1,0 +1,10 @@
+{
+  "name": "agent-undo",
+  "version": "1.0.0",
+  "description": "Blast-radius guard for coding agents: classifies every shell, SQL, Docker, Kubernetes, Terraform and Git command as SAFE, SNAPSHOT_FIRST or CRITICAL_BLOCK, captures a rollback snapshot with restore.sh before risky commands and hard-blocks destructive ones until a human allows them.",
+  "author": {"name": "Play Rockets LLC", "url": "https://www.playrockets.com/"},
+  "homepage": "https://shield.entitywitness.com/undo",
+  "repository": "https://github.com/Eugene9D/agent-undo",
+  "license": "MIT",
+  "keywords": ["claude-code", "hooks", "PreToolUse", "safety", "rollback", "snapshot", "agent-security", "codex", "cursor"]
+}

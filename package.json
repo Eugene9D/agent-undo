@@ -1,0 +1,16 @@
+{
+  "name": "agent-undo",
+  "version": "1.0.0",
+  "description": "Blast-radius guard for coding agents: SAFE / SNAPSHOT_FIRST / CRITICAL_BLOCK with automatic rollback snapshots and restore.sh.",
+  "bin": {"agent-undo": "bin/agent-undo.js"},
+  "files": ["bin/", "hooks/", ".claude-plugin/", "cursor/", "codex/", "antigravity/", "install.sh", "README.md", "LICENSE"],
+  "scripts": {"test": "python3 -m unittest discover -s tests -v"},
+  "engines": {"node": ">=16"},
+  "keywords": ["claude-code", "codex", "cursor", "antigravity", "hooks", "PreToolUse", "agent-safety", "rollback", "snapshot"],
+  "homepage": "https://shield.entitywitness.com/undo",
+  "repository": {"type": "git", "url": "git+https://github.com/Eugene9D/agent-undo.git"},
+  "bugs": {"url": "https://github.com/Eugene9D/agent-undo/issues"},
+  "author": "Play Rockets LLC (https://www.playrockets.com/)",
+  "license": "MIT",
+  "dependencies": {}
+}
