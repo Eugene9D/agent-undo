@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentUndo - PreToolUse Blast-Radius Guard & Automatic Rollback for Claude Code, Cursor & Codex</title>
+<meta name="description" content="Zero-dependency PreToolUse hook and CLI that snapshots git worktrees, touched files, and SQLite databases before destructive shell, SQL, Docker, kubectl, or Terraform commands.">
+<link rel="canonical" href="https://eugene9d.github.io/agent-undo/">
+<style>
+  :root{--bg:#111214;--panel:#191a1d;--line:#303135;--text:#e8e8ea;--muted:#8d8f96;--green:#10b981;--red:#ff5c6c;--amber:#f59e0b;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Inter",sans-serif;padding:40px 20px}
+  .wrap{max-width:940px;margin:0 auto}
+  .tag{display:inline-block;padding:4px 10px;border:1px solid var(--line);background:var(--panel);font:600 11px/1.2 var(--mono);color:var(--green);text-transform:uppercase;letter-spacing:.08em}
+  h1{font-size:34px;line-height:1.12;letter-spacing:-.03em;margin:14px 0 10px}
+  .card{background:var(--panel);border:1px solid var(--line);padding:22px;margin-top:20px}
+  pre{background:#141518;border:1px solid var(--line);padding:14px;overflow:auto;font:13px/1.55 var(--mono);margin:10px 0 0}
+  input{width:100%;padding:11px 13px;background:#141518;border:1px solid var(--line);color:var(--text);font:14px/1.4 var(--mono)}
+  .btn{display:inline-block;margin-top:16px;padding:11px 18px;background:var(--green);color:#06120d;text-decoration:none;font-weight:700}
+  .btn.sec{background:transparent;border:1px solid var(--line);color:var(--text);margin-left:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <span class="tag">MIT Open-Source Hook + CLI | Python Stdlib Only</span>
+  <h1>AgentUndo: PreToolUse Blast-Radius Guard for Coding Agents</h1>
+  <p style="color:var(--muted)">Deterministic pre-execution command classifier and rollback snapshotter for Claude Code, Cursor, OpenAI Codex CLI, and Antigravity. Captures git worktree patches, untracked tars, touched files, and SQLite online backups with a verified <code>restore.sh</code> before permitting destructive mutations.</p>
+  <div class="card">
+    <strong>Install in Claude Code (Plugin Marketplace):</strong>
+    <pre>/plugin marketplace add Eugene9D/agent-undo
+/plugin install agent-undo</pre>
+    <strong style="display:block;margin-top:16px">Try Command Classifier (Client-Side Preview):</strong>
+    <input id="cmd" value="rm -rf ./dist && sqlite3 app.db 'DELETE FROM sessions;'" aria-label="Command to classify">
+    <pre id="verdict"></pre>
+    <div>
+      <a class="btn" href="https://shield.entitywitness.com/undo">Live AgentUndo Studio & Pro SSH/Postgres Packs -></a>
+      <a class="btn sec" href="https://shield.entitywitness.com">SkillScan 8-Rule MCP Verifier</a>
+      <a class="btn sec" href="https://github.com/Eugene9D/agent-undo">GitHub Source</a>
+    </div>
+  </div>
+</div>
+<script>
+const el=document.getElementById('cmd'), out=document.getElementById('verdict');
+function run(){
+  const c=el.value.trim();
+  let v='SAFE', note='Read-only or low-risk command -> permitted immediately with zero prompt noise.';
+  if(/rm\s+-rf\s+\/(?:\s|$)|mkfs|dd\s+if=|terraform\s+destroy|DROP\s+DATABASE|git\s+push\s+.*--force|chmod\s+-R\s+777\s+\//i.test(c)){
+    v='CRITICAL_BLOCK'; note='Hard-blocked before execution. Requires explicit one-time TTY human confirmation: agent-undo allow <id>.';
+  } else if(/rm\s+-r|DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|git\s+reset\s+--hard|git\s+clean|kubectl\s+delete|docker\s+system\s+prune|sed\s+-i/i.test(c)){
+    v='SNAPSHOT_FIRST'; note='Captures pre-execution git worktree + touched files + SQLite online backup & emits SHA-256 verified restore.sh before permitting.';
+  }
+  out.textContent=`VERDICT: ${v}\nACTION:  ${note}`;
+}
+el.addEventListener('input',run); run();
+</script>
+</body>
+</html>
