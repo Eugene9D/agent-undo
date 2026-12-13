@@ -18,7 +18,7 @@ Built after the server-wipe reports in `openai/codex#59060`: an agent ran a dest
 /plugin install agent-undo
 
 # Any host: npm (Node shim around the Python engine)
-npm install -g agent-undo
+npm install -g github:Eugene9D/agent-undo
 
 # Any host: from source, read it first
 curl -fsSLO https://shield.entitywitness.com/install.sh && less install.sh && sh install.sh
