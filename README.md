@@ -8,6 +8,18 @@
 | `SNAPSHOT_FIRST` | A pre-execution snapshot is captured and a verified one-command `restore.sh` is emitted **before** the command runs. If the snapshot fails, the command is blocked (fail closed). Rollback is manual: `agent-undo restore ID --yes`. | `git reset --hard`, `git clean -fdx`, `rm -r src/old`, `sqlite3 app.db "DELETE FROM t"`, `sed -i`, `> config.yml`, `kubectl apply`, `terraform apply`, `crontab -r` |
 | `CRITICAL_BLOCK` | Hard block. The agent is told not to retry. A human can allow exactly that command once. | `rm -rf /`, `rm -rf "$UNSET/"`, `rm -rf ~`, `systemctl stop`, `docker system prune`, `DROP TABLE`, `TRUNCATE`, `terraform destroy`, `kubectl delete`, `git push --force`, `mkfs`, `dd of=/dev/sda`, `chmod -R 777 /`, `curl ... \| sh` |
 
+## Quick Install (30 seconds)
+
+```sh
+# Claude Code (official plugin loader)
+/plugin marketplace add Eugene9D/agent-undo
+/plugin install agent-undo
+
+# Cursor / Codex CLI / any host (verified GitHub tarball or git tag)
+curl -fsSLO https://shield.entitywitness.com/install.sh && less install.sh && sh install.sh --merge-hooks
+npm install -g github:Eugene9D/agent-undo
+```
+
 Built after the server-wipe reports in `openai/codex#59060`: an agent ran a destructive command it believed was routine. agent-undo makes that class of mistake either reversible or impossible without a human.
 
 ## Install
